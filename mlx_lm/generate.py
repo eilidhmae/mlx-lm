@@ -5,6 +5,7 @@ import contextlib
 import copy
 import functools
 import json
+import os
 import sys
 import time
 from collections import deque
@@ -470,6 +471,270 @@ def generate_step(
         n += 1
 
 
+def _is_mtp_drafter(draft_model: nn.Module) -> bool:
+    """True when the draft model is a Gemma-4-style MTP head (cross-attends to
+    the target's K/V; owns no KV cache; forward takes inputs_embeds +
+    shared_kv_states and returns (last_hidden, logits))."""
+    return getattr(draft_model, "model_type", "") == "gemma4_assistant"
+
+
+# Default hidden-state variant fed to the MTP head as `target_last_hidden`.
+# "pre_norm" is the residual stream before the target's final RMSNorm;
+# "post_norm" is the normed hidden behind the logits. On the 8-bit gemma-4-31B
+# target both are plumbing-lossless (the head only ever shortcuts tokens the
+# target then confirms under the same verify schedule); pre_norm is the default.
+# Override via the MLX_LM_MTP_HIDDEN env var ("pre_norm" | "post_norm").
+_MTP_HIDDEN_VARIANT = os.environ.get("MLX_LM_MTP_HIDDEN", "pre_norm")
+
+
+def _gemma4_text_model(model):
+    """Drill down to the inner Gemma4TextModel (the module that owns
+    ``embed_tokens``, ``embed_scale`` and the per-layer ``layers`` carrying
+    ``.layer_type``). The wrapping is Model.language_model.model for the
+    multimodal gemma4 wrapper, Model.model for the bare gemma4_text wrapper."""
+    m = model
+    # gemma4.Model -> language_model (gemma4_text.Model)
+    if hasattr(m, "language_model"):
+        m = m.language_model
+    # gemma4_text.Model -> model (Gemma4TextModel)
+    if hasattr(m, "model") and hasattr(m.model, "embed_tokens"):
+        m = m.model
+    if not hasattr(m, "embed_tokens"):
+        raise AttributeError(
+            "Could not locate the Gemma4TextModel (no embed_tokens found) "
+            "for MTP K/V + hidden harvest."
+        )
+    return m
+
+
+def _harvest_shared_kv(model, model_cache):
+    """Group the target's per-layer K/V into the per-layer-type dict the MTP
+    head cross-attends to: {"full_attention": (k, v), "sliding_attention":
+    (k, v)}. HF's gemma4_assistant uses, for each layer_type, the K/V of the
+    *last* target layer of that type (see modeling_gemma4_assistant.py: "the
+    computed KV values for the last layer of each layer_type"; the producing
+    layer is the one with store_full_length_kv=True, i.e. the last non-shared
+    layer of its type). With num_kv_shared_layers=0 every layer owns its K/V,
+    so that is simply the last layer index of each type.
+
+    Each cache object exposes ``.state`` as ``(keys, values)`` of shape
+    ``(B, n_kv_heads, offset, head_dim)`` already RoPE'd, normed and
+    accumulated. Sliding layers use a RotatingKVCache windowed to
+    ``sliding_window``; for contexts within the window its state is the full
+    contiguous K/V (correct). Beyond the window the window-truncated K/V will
+    NOT match HF's full-length stored K/V — a known limitation flagged for
+    long-context drafting.
+    """
+    lm = _gemma4_text_model(model)
+    layer_types = lm.layers
+    # Map layer_type -> last layer index of that type.
+    last_of_type = {}
+    for idx, layer in enumerate(layer_types):
+        last_of_type[layer.layer_type] = idx
+    shared = {}
+    for lt, idx in last_of_type.items():
+        c = model_cache[idx]
+        k, v = c.state
+        # Defensive: trim to true offset in case state returns over-allocation.
+        off = c.offset
+        if k.shape[-2] != off:
+            k = k[..., :off, :]
+            v = v[..., :off, :]
+        shared[lt] = (k, v)
+    return shared
+
+
+def _mtp_speculative_generate_step(
+    *,
+    prompt: mx.array,
+    model: nn.Module,
+    draft_model: nn.Module,
+    num_draft_tokens: int,
+    max_tokens: int,
+    sampler,
+    logits_processors,
+    prompt_cache,
+    prefill_step_size: int,
+    kv_bits,
+    kv_group_size: int,
+    quantized_kv_start: int,
+) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
+    """Speculative decoding with a Gemma-4 MTP drafter head.
+
+    Plumbing-correctness contract: with greedy sampling this MUST yield
+    token-for-token identical output to pure-target greedy generation,
+    regardless of draft quality (rejected drafts are corrected). The drafter
+    runs ONE position per forward (q_len==1), where the head's bidirectional
+    mask degenerates to full attention over the shared K/V, so mask=None is
+    correct and no per-step mask construction is needed.
+    """
+    if logits_processors:
+        raise NotImplementedError(
+            "logits_processors are not supported on the MTP speculative path."
+        )
+
+    y = prompt.astype(mx.uint32)
+
+    if prompt_cache is None:
+        model_cache = cache.make_prompt_cache(model)
+    else:
+        model_cache = prompt_cache
+
+    if not cache.can_trim_prompt_cache(model_cache):
+        types = {type(c).__name__ for c in model_cache if not c.is_trimmable()}
+        raise ValueError(
+            f"Speculative decoding requires a trimmable prompt cache (got {types})."
+        )
+
+    sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
+
+    quantize_cache_fn = functools.partial(
+        maybe_quantize_kv_cache,
+        quantized_kv_start=quantized_kv_start,
+        kv_group_size=kv_group_size,
+        kv_bits=kv_bits,
+    )
+
+    lm = _gemma4_text_model(model)
+    target_embed = lm.embed_tokens
+    embed_scale = getattr(lm, "embed_scale", 1.0)
+    hidden_key = _MTP_HIDDEN_VARIANT
+
+    def _sample(logits):
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        tok = sampler(logprobs)
+        return tok, logprobs
+
+    def _target_forward(tokens, n_predict):
+        """Run the target over `tokens`, advancing model_cache. Returns
+        (sampled_tokens (n_predict,), logprobs (n_predict, V), hidden_dict,
+        cache_offset_before_this_call)."""
+        with mx.stream(generation_stream):
+            logits, hidden = model(tokens[None], cache=model_cache, return_hidden=True)
+            quantize_cache_fn(model_cache)
+            tail_logits = logits[:, -n_predict:, :]
+            toks, lps = [], []
+            for i in range(n_predict):
+                t, lp = _sample(tail_logits[:, i, :])
+                toks.append(t)
+                lps.append(lp)
+            return (
+                mx.concatenate(toks, axis=0),
+                mx.concatenate(lps, axis=0),
+                hidden,
+            )
+
+    def _draft_tokens(num_draft, last_token, last_target_hidden):
+        """Generate `num_draft` draft tokens by recirculating the MTP head.
+
+        last_token: (1,) the most recent accepted/target token id.
+        last_target_hidden: (1, 1, H) the target's hidden for that token
+          (the head's first-step target_last_hidden). Subsequent steps feed
+          back the head's own returned last_hidden.
+        """
+        if num_draft <= 0:
+            return mx.array([], mx.uint32)
+        shared_kv = _harvest_shared_kv(model, model_cache)
+        # position of the next token to draft = current target context length.
+        base_pos = model_cache[0].offset
+        cur_hidden = last_target_hidden  # (1, 1, H)
+        cur_token = last_token  # (1,)
+        drafts = []
+        with mx.stream(generation_stream):
+            for j in range(num_draft):
+                emb = target_embed(cur_token[None]) * embed_scale  # (1,1,H)
+                inputs_embeds = mx.concatenate([emb, cur_hidden], axis=-1)
+                pos = mx.array([[base_pos + j]], dtype=mx.int32)
+                new_hidden, logits = draft_model(
+                    inputs_embeds, shared_kv, position_ids=pos, mask=None
+                )
+                tok = mx.argmax(logits[:, -1, :], axis=-1).astype(mx.uint32)
+                mx.async_eval(tok)
+                drafts.append(tok)
+                cur_hidden = new_hidden
+                cur_token = tok
+        return mx.concatenate(drafts)
+
+    # --- Prefill the target over all but the last prompt token. ---
+    with mx.stream(generation_stream):
+        while y.size > 1:
+            n_to_process = min(prefill_step_size, y.size - 1)
+            model(y[:n_to_process][None], cache=model_cache)
+            quantize_cache_fn(model_cache)
+            mx.eval([c.state for c in model_cache])
+            y = y[n_to_process:]
+            mx.clear_cache()
+
+    # First target step on the last prompt token: produces token #0 and the
+    # hidden used to seed the first draft burst.
+    ntoks = 0
+    num_draft = 0
+    n = 0
+
+    sampled, logprobs, hidden = _target_forward(y, 1)
+    mx.eval(sampled, logprobs)
+    last_hidden = hidden[hidden_key][:, -1:, :]  # (1,1,H)
+    cur_y = sampled  # (1,) the verified token #0 (not yet yielded)
+    cur_logprobs = logprobs  # (1, V)
+
+    try:
+        while True:
+            # Yield the already-verified current token.
+            if ntoks == max_tokens:
+                break
+            yield cur_y.item(), cur_logprobs[0], False
+            ntoks += 1
+            if ntoks == max_tokens:
+                break
+
+            num_draft = min(max_tokens - ntoks, num_draft_tokens)
+            draft_tokens = _draft_tokens(num_draft, cur_y, last_hidden)
+            mx.eval(draft_tokens)
+
+            # Verify: target forward over [cur_y, draft_tokens] gives
+            # next-token predictions at each position. Position 0 predicts the
+            # token after cur_y (= correction for draft[0]); position i predicts
+            # the token after draft[i-1].
+            verify_in = mx.concatenate([cur_y, draft_tokens])
+            sampled, logprobs, hidden = _target_forward(verify_in, num_draft + 1)
+            mx.eval(sampled, logprobs)
+            t_tokens = sampled.tolist()
+            d_tokens = draft_tokens.tolist()
+
+            n = 0
+            while n < num_draft:
+                if t_tokens[n] != d_tokens[n]:
+                    break
+                # draft[n] accepted: it equals the target's greedy token.
+                yield d_tokens[n], logprobs[n], True
+                ntoks += 1
+                n += 1
+                if ntoks == max_tokens:
+                    break
+            if ntoks == max_tokens:
+                # Cache holds num_draft+1 appended; we consumed n accepted + the
+                # cur_y that was already counted. Rewind unused draft positions.
+                cache.trim_prompt_cache(model_cache, num_draft - n)
+                break
+
+            # The target's prediction at position n is the corrected token
+            # (first rejected, or the bonus token if all accepted). It becomes
+            # the next current token, carried to the top of the loop.
+            cur_y = mx.array([t_tokens[n]], mx.uint32)
+            cur_logprobs = logprobs[n : n + 1]
+            # Hidden for the corrected token lives at position n of this verify
+            # forward's hidden (predicts token n+1's input == seeds next draft).
+            last_hidden = hidden[hidden_key][:, n : n + 1, :]
+
+            # Cache rewind: the verify forward appended (num_draft+1) tokens to
+            # the cache. We keep cur_y (position n, the corrected token) and
+            # everything before it; drop the (num_draft - n) trailing positions
+            # (the rejected drafts and the unused bonus slot beyond n).
+            cache.trim_prompt_cache(model_cache, num_draft - n)
+    finally:
+        pass
+
+
 def speculative_generate_step(
     prompt: mx.array,
     model: nn.Module,
@@ -514,6 +779,28 @@ def speculative_generate_step(
         Tuple[mx.array, mx.array, bool]: One token, a vector of log probabilities,
           and a bool indicating if the token was generated by the draft model
     """
+
+    # MTP (multi-token-prediction) drafters such as gemma4_assistant break the
+    # three assumptions of the standalone-draft path below: they own no KV cache,
+    # they consume the target's hidden state + per-layer-type K/V (not token ids),
+    # and their forward returns (last_hidden, logits). Detect and delegate to the
+    # additive MTP path, leaving the standalone-draft path untouched.
+    if _is_mtp_drafter(draft_model):
+        yield from _mtp_speculative_generate_step(
+            prompt=prompt,
+            model=model,
+            draft_model=draft_model,
+            num_draft_tokens=num_draft_tokens,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            logits_processors=logits_processors,
+            prompt_cache=prompt_cache,
+            prefill_step_size=prefill_step_size,
+            kv_bits=kv_bits,
+            kv_group_size=kv_group_size,
+            quantized_kv_start=quantized_kv_start,
+        )
+        return
 
     y = prompt.astype(mx.uint32)
     prev_tokens = None
