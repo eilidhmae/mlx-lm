@@ -41,6 +41,7 @@ from .generate import (
 )
 from .models.cache import (
     LRUPromptCache,
+    can_trim_prompt_cache,
     make_prompt_cache,
 )
 from .sample_utils import make_logits_processors, make_sampler
@@ -989,6 +990,25 @@ class ResponseGenerator:
             cache, rest = self.prompt_cache.fetch_nearest_cache(
                 self.model_provider.model_key, prompt
             )
+            # Graceful fallback for MTP speculative decoding (gemma4_assistant):
+            # _mtp_speculative_generate_step requires a trimmable prompt cache and
+            # raises otherwise. fetch_nearest_cache's exact/shorter-prefix reuse
+            # branches can hand back a RotatingKVCache that has wrapped past its
+            # sliding window (offset >= max_size -> not trimmable) on a reused
+            # >window-length sequence. Rather than let that surface as an HTTP 500
+            # mid-session, drop the reused cache and re-prefill fresh: a fresh
+            # make_prompt_cache is trimmable, so speculation proceeds; the only
+            # cost is recomputing the prefix this one request. (The longer+trim
+            # reuse branch is already trimmability-guarded; this covers the other
+            # two.) Non-MTP draft / no-draft paths are unaffected.
+            draft = self.model_provider.draft_model
+            if (
+                cache is not None
+                and draft is not None
+                and _is_mtp_drafter(draft)
+                and not can_trim_prompt_cache(cache)
+            ):
+                cache, rest = None, prompt
             ctx.prompt_cache_count = len(prompt) - len(rest)
             cache_key = prompt[:]
             if cache is None:
