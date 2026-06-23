@@ -968,6 +968,22 @@ class ResponseGenerator:
             sampler = _make_sampler(args, tokenizer)
             logits_processors = _make_logits_processors(args)
 
+            # MTP speculative drafters (gemma4_assistant) don't support
+            # logits_processors. Reject the request up front with a clear,
+            # client-facing message rather than letting the spec-decode path
+            # raise an opaque NotImplementedError that surfaces as a bare 500.
+            if (
+                logits_processors
+                and self.model_provider.draft_model is not None
+                and _is_mtp_drafter(self.model_provider.draft_model)
+            ):
+                raise ValueError(
+                    "repetition_penalty / presence_penalty / frequency_penalty "
+                    "/ logit_bias are not supported when an MTP speculative "
+                    "draft model is loaded (gemma4_assistant); omit them or "
+                    "run the server without the draft."
+                )
+
             # Load the KV cache
             self._log_cache_stats()
             cache, rest = self.prompt_cache.fetch_nearest_cache(
