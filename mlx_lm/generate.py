@@ -526,10 +526,20 @@ def _harvest_shared_kv(model, model_cache):
     long-context drafting.
     """
     lm = _gemma4_text_model(model)
-    layer_types = lm.layers
-    # Map layer_type -> last layer index of that type.
+    layers = lm.layers
+    # Only the first M = num_hidden_layers - num_kv_shared_layers layers OWN a
+    # KV cache entry (see Gemma4TextModel.make_cache); cache index == layer
+    # index for those. The trailing num_kv_shared_layers layers REUSE an
+    # earlier layer's K/V (see __init__.previous_kvs) and own no cache object,
+    # so model_cache only has M entries. The HF contract wants, per layer_type,
+    # the K/V of the last *KV-owning* layer of that type — i.e. the last layer
+    # index < M of each type. This is correct-by-construction for both
+    # num_kv_shared_layers == 0 (M == N, last layer of each type) and > 0.
+    num_owning = len(model_cache)
     last_of_type = {}
-    for idx, layer in enumerate(layer_types):
+    for idx, layer in enumerate(layers):
+        if idx >= num_owning:
+            break
         last_of_type[layer.layer_type] = idx
     shared = {}
     for lt, idx in last_of_type.items():
@@ -597,7 +607,10 @@ def _mtp_speculative_generate_step(
 
     lm = _gemma4_text_model(model)
     target_embed = lm.embed_tokens
-    embed_scale = getattr(lm, "embed_scale", 1.0)
+    # embed_scale is always sqrt(hidden_size) on the Gemma4TextModel
+    # (set in __init__). No silent fallback: a missing attribute means we
+    # located the wrong module and a 1.0 default would silently produce garbage.
+    embed_scale = lm.embed_scale
     hidden_key = _MTP_HIDDEN_VARIANT
 
     def _sample(logits):
@@ -670,6 +683,14 @@ def _mtp_speculative_generate_step(
     ntoks = 0
     num_draft = 0
     n = 0
+    # Number of speculative draft K/V positions currently sitting in the cache
+    # that the loop has NOT yet trimmed. Set after each verify forward,
+    # decremented as drafts are accepted, zeroed at every in-loop trim. The
+    # finally trims exactly this many so an abandoned generator (caller breaks /
+    # closes early with a reused external prompt_cache) leaves no stale draft
+    # K/V. Idempotent: trim(0) is a no-op, so the finally never double-trims a
+    # clean exit that already trimmed.
+    stale = 0
 
     sampled, logprobs, hidden = _target_forward(y, 1)
     mx.eval(sampled, logprobs)
@@ -700,6 +721,10 @@ def _mtp_speculative_generate_step(
             mx.eval(sampled, logprobs)
             t_tokens = sampled.tolist()
             d_tokens = draft_tokens.tolist()
+            # The verify forward appended num_draft+1 tokens: cur_y (genuine)
+            # plus num_draft speculative draft positions. All num_draft drafts
+            # are stale until accepted below.
+            stale = num_draft
 
             n = 0
             while n < num_draft:
@@ -709,12 +734,14 @@ def _mtp_speculative_generate_step(
                 yield d_tokens[n], logprobs[n], True
                 ntoks += 1
                 n += 1
+                stale -= 1  # this draft's K/V is now genuine, not stale
                 if ntoks == max_tokens:
                     break
             if ntoks == max_tokens:
                 # Cache holds num_draft+1 appended; we consumed n accepted + the
                 # cur_y that was already counted. Rewind unused draft positions.
                 cache.trim_prompt_cache(model_cache, num_draft - n)
+                stale = 0
                 break
 
             # The target's prediction at position n is the corrected token
@@ -731,8 +758,15 @@ def _mtp_speculative_generate_step(
             # everything before it; drop the (num_draft - n) trailing positions
             # (the rejected drafts and the unused bonus slot beyond n).
             cache.trim_prompt_cache(model_cache, num_draft - n)
+            stale = 0
     finally:
-        pass
+        # Restore the cache to contain only genuinely-emitted tokens. On any
+        # clean exit stale is 0 (no-op). On an abandoned generator (caller
+        # breaks / gen.close() mid accept-loop) stale holds the untrimmed
+        # speculative draft K/V; trim it so the reused external prompt_cache is
+        # left consistent for the caller's next use.
+        if stale:
+            cache.trim_prompt_cache(model_cache, stale)
 
 
 def speculative_generate_step(

@@ -34,12 +34,13 @@ PROMPTS = [
 class RejectStub:
     model_type = "gemma4_assistant"
 
-    def __init__(self, vocab):
+    def __init__(self, vocab, hidden_size):
         self.vocab = vocab
+        self.hidden_size = hidden_size
 
     def __call__(self, inputs_embeds, shared_kv, position_ids=None, mask=None):
         B, L, _ = inputs_embeds.shape
-        last_hidden = mx.zeros((B, L, 2560))
+        last_hidden = mx.zeros((B, L, self.hidden_size))
         logits = mx.zeros((B, L, self.vocab))
         logits[:, :, 0] = 1e9
         return last_hidden, logits
@@ -61,7 +62,9 @@ def main():
     draft, _ = load(DRAFT)
     g._MTP_HIDDEN_VARIANT = "pre_norm"
     os.environ["MLX_LM_MTP_HIDDEN"] = "pre_norm"
-    stub = RejectStub(draft.args.text_config["vocab_size"])
+    stub = RejectStub(
+        draft.args.text_config["vocab_size"], draft.args.backbone_hidden_size
+    )
 
     prompts = [
         mx.array(

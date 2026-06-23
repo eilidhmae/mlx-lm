@@ -48,12 +48,13 @@ class RejectStub:
 
     model_type = "gemma4_assistant"
 
-    def __init__(self, vocab):
+    def __init__(self, vocab, hidden_size):
         self.vocab = vocab
+        self.hidden_size = hidden_size
 
     def __call__(self, inputs_embeds, shared_kv, position_ids=None, mask=None):
         B, L, _ = inputs_embeds.shape
-        H = 2560  # backbone_hidden_size for the 31B head
+        H = self.hidden_size  # = draft.args.backbone_hidden_size
         last_hidden = mx.zeros((B, L, H))
         logits = mx.zeros((B, L, self.vocab))
         # impossible token id 0 forced to win → guaranteed mismatch w/ target.
@@ -78,7 +79,7 @@ def main():
     g._MTP_HIDDEN_VARIANT = "pre_norm"
     os.environ["MLX_LM_MTP_HIDDEN"] = "pre_norm"
     vocab = draft.args.text_config["vocab_size"]
-    stub = RejectStub(vocab)
+    stub = RejectStub(vocab, draft.args.backbone_hidden_size)
 
     all_ok = True
     for i, text in enumerate(PROMPTS):
