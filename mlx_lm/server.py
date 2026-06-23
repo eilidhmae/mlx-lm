@@ -36,6 +36,7 @@ from ._version import __version__
 from .generate import (
     BatchGenerator,
     SequenceStateMachine,
+    _is_mtp_drafter,
     stream_generate,
 )
 from .models.cache import (
@@ -976,7 +977,15 @@ class ResponseGenerator:
             cache_key = prompt[:]
             if cache is None:
                 cache = make_prompt_cache(self.model_provider.model)
-                if self.model_provider.draft_model is not None:
+                # MTP drafters (e.g. gemma4_assistant) own no KV cache — they
+                # cross-attend to the target's. make_prompt_cache(draft_model)
+                # would raise NotImplementedError, and the MTP spec-decode path
+                # expects a target-only prompt_cache. Only append a draft cache
+                # for standalone draft models (path left intact for those).
+                if (
+                    self.model_provider.draft_model is not None
+                    and not _is_mtp_drafter(self.model_provider.draft_model)
+                ):
                     cache += make_prompt_cache(self.model_provider.draft_model)
 
             # Process the prompt and generate tokens
