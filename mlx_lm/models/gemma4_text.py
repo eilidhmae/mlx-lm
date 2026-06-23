@@ -520,6 +520,7 @@ class Gemma4TextModel(nn.Module):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
         per_layer_inputs: Optional[mx.array] = None,
+        return_hidden: bool = False,
     ):
         # Make the initial hidden state
         if input_embeddings is None:
@@ -572,7 +573,15 @@ class Gemma4TextModel(nn.Module):
 
             intermediates[idx] = (kvs, offset)
 
-        return self.norm(h)
+        normed = self.norm(h)
+        if return_hidden:
+            # Additive MTP path: also surface the hidden states. `pre_norm` is
+            # the residual-stream hidden BEFORE the final RMSNorm; `post_norm`
+            # is the normed hidden that becomes the logits. The drafter concats
+            # one of these as `target_last_hidden` — which one is decided by the
+            # lossless gate (see gemma4_mtp_generate_step).
+            return normed, {"pre_norm": h, "post_norm": normed}
+        return normed
 
 
 class Model(nn.Module):
@@ -592,19 +601,25 @@ class Model(nn.Module):
         cache=None,
         input_embeddings: Optional[mx.array] = None,
         per_layer_inputs: Optional[mx.array] = None,
+        return_hidden: bool = False,
     ):
         out = self.model(
             inputs,
             cache=cache,
             input_embeddings=input_embeddings,
             per_layer_inputs=per_layer_inputs,
+            return_hidden=return_hidden,
         )
+        if return_hidden:
+            out, hidden = out
         if self.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:
             out = self.lm_head(out)
         if self.final_logit_softcapping is not None:
             out = logit_softcap(self.final_logit_softcapping, out)
+        if return_hidden:
+            return out, hidden
         return out
 
     def sanitize(self, weights):

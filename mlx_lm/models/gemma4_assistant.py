@@ -53,7 +53,20 @@ class AssistantAttention(nn.Module):
         self.layer_type = layer_type
         self.hidden_size = tc["hidden_size"]
         self.n_heads = tc["num_attention_heads"]
-        self.n_kv_heads = tc["num_key_value_heads"]
+        # The drafter cross-attends to the TARGET's per-layer-type K/V. The
+        # target uses a different KV-head count per layer type: full-attention
+        # layers carry `num_global_key_value_heads` (e.g. 4 on gemma-4-31B),
+        # while sliding-attention layers carry `num_key_value_heads` (e.g. 16).
+        # The GQA repeat factor (n_heads // n_kv_heads) must therefore be
+        # computed per layer type, or the full-attention K/V repeat is wrong
+        # (8, not 2, on the real 31B target). Fall back to num_key_value_heads
+        # when num_global_key_value_heads is absent — this preserves the
+        # synthetic unit-test configs, where full layers then use 16/2.
+        global_kv = tc.get("num_global_key_value_heads")
+        if layer_type == "full_attention" and global_kv:
+            self.n_kv_heads = global_kv
+        else:
+            self.n_kv_heads = tc["num_key_value_heads"]
         # Full-attention layers use `global_head_dim` (mirrors gemma4_text.Attention).
         # Sliding-attention layers use plain `head_dim`. Falls back to head_dim
         # if global_head_dim is unset (e.g. small synthetic test configs).
@@ -63,7 +76,12 @@ class AssistantAttention(nn.Module):
             if (layer_type == "full_attention" and global_hd)
             else tc["head_dim"]
         )
-        self.scale = self.head_dim**-0.5
+        # Gemma4 attention uses unit scaling (scaling=1.0 in HF
+        # Gemma4TextAttention; self.scale=1.0 in gemma4_text.Attention), NOT
+        # the usual head_dim**-0.5. The query magnitude is already controlled
+        # by q_norm. Using head_dim**-0.5 here distorts the attention
+        # distribution and breaks lossless agreement with the target.
+        self.scale = 1.0
 
         self.q_proj = nn.Linear(
             self.hidden_size, self.n_heads * self.head_dim, bias=False
