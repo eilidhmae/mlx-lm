@@ -1,5 +1,7 @@
 # Copyright © 2025 Apple Inc.
 
+import os
+import sys
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Dict, List, Optional
@@ -11,6 +13,31 @@ from .base import BaseModelArgs, create_attention_mask, scaled_dot_product_atten
 from .cache import KVCache, RotatingKVCache, _BaseCache
 from .rope_utils import initialize_rope
 from .switch_layers import SwitchGLU
+
+# Opt-in: full-length K/V retention on the sliding-window layers (see Model.make_cache).
+_FULL_SLIDING_KV_LOGGED = False
+
+
+def _full_sliding_kv_enabled():
+    global _FULL_SLIDING_KV_LOGGED
+    on = os.environ.get("MLX_GEMMA4_FULL_SLIDING_KV", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if on and not _FULL_SLIDING_KV_LOGGED:
+        # One-time stderr note: this mode trades byte-exact greedy determinism for
+        # speculation past the sliding window. Operators should know it is active.
+        print(
+            "[gemma4] MLX_GEMMA4_FULL_SLIDING_KV on: full-length sliding K/V "
+            "(MTP speculation continues past the window; output is distribution-"
+            "faithful but not byte-exact past it).",
+            file=sys.stderr,
+            flush=True,
+        )
+        _FULL_SLIDING_KV_LOGGED = True
+    return on
 
 
 @dataclass
@@ -689,9 +716,38 @@ class Model(nn.Module):
 
     def make_cache(self):
         first_kv_shared = self.args.num_hidden_layers - self.args.num_kv_shared_layers
+        full_sliding_kv = _full_sliding_kv_enabled()
         caches = []
         for i in range(first_kv_shared):
             if self.args.layer_types[i] == "full_attention":
+                caches.append(KVCache())
+            elif full_sliding_kv:
+                # Opt-in (MLX_GEMMA4_FULL_SLIDING_KV): retain full-length K/V on the
+                # sliding-window layers via a plain KVCache instead of a
+                # RotatingKVCache. The sliding window is enforced by the attention
+                # MASK (create_causal_mask(..., window_size)), NOT by how many keys
+                # the cache physically holds, so a full KVCache + the same window
+                # mask is attention-identical to RotatingKVCache (verified: plain
+                # greedy is byte-identical past the window). The difference: KVCache
+                # is always trimmable, so MTP speculative decoding's post-verify
+                # trim keeps working PAST the 1024-token wrap, where a RotatingKVCache
+                # becomes non-trimmable and speculation must be suppressed (the
+                # throughput "cliff"). Trade-off: (a) sliding-layer KV grows to the
+                # full context length instead of capping at the window. On the 31B
+                # (60 layers, bf16 KV) the full cache is ~0.84 MB/token — ~40 GB at
+                # 8k, ~60 GB at 32k, ~88 GB at 64k, but ~110 GB KV + ~33 GB weights
+                # ≈ 142 GB at 131k => OOM on a 128 GB box above ~100k tokens (stock
+                # RotatingKVCache caps sliding KV and stays ~40 GB at 131k). So enable
+                # this only for contexts up to ~64k — which is where the 1024-window
+                # cliff actually bites anyway; do NOT use it for very-long-context runs.
+                # (b) past the window the speculative output is distribution-
+                # faithful but NOT byte-identical to the all-reject reference — it
+                # differs only by benign floating-point near-tie flips (the same
+                # 8-bit non-determinism two pure-target greedy schedules already show;
+                # see mtp_determinism.py / mtp_lossless_gate.py). So this mode does NOT
+                # pass the byte-exact mtp_oracle_check gate by design; its bar is
+                # coherence + distribution fidelity. Default (unset) keeps stock
+                # RotatingKVCache + graceful suppression past 1024.
                 caches.append(KVCache())
             else:
                 caches.append(

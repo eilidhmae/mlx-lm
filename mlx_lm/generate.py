@@ -599,7 +599,13 @@ def _mtp_speculative_generate_step(
 
     Plumbing-correctness contract: with greedy sampling this MUST yield
     token-for-token identical output to pure-target greedy generation,
-    regardless of draft quality (rejected drafts are corrected). The drafter
+    regardless of draft quality (rejected drafts are corrected). Exception:
+    when MLX_GEMMA4_FULL_SLIDING_KV is set, speculation continues past the
+    1024 sliding window (the cache stays trimmable); output there is
+    distribution-faithful but NOT byte-exact — the batched verify uses a
+    different K/V schedule than pure-target greedy, so near-tie logits can flip
+    (the same 8-bit non-determinism two pure-target schedules already show; see
+    mtp_determinism.py / mtp_lossless_gate.py). The drafter
     runs ONE position per forward (q_len==1), where the head's bidirectional
     mask degenerates to full attention over the shared K/V, so mask=None is
     correct and no per-step mask construction is needed.
