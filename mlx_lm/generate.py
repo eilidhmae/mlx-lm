@@ -478,6 +478,32 @@ def _is_mtp_drafter(draft_model: nn.Module) -> bool:
     return getattr(draft_model, "model_type", "") == "gemma4_assistant"
 
 
+def _cache_trimmable_after(model_cache, k: int) -> bool:
+    """True if every cache layer will still be trimmable after `k` tokens are
+    appended this round.
+
+    Speculative decoding appends (num_draft+1) tokens to the model cache and
+    then trims the unaccepted tail back off. Gemma's sliding-attention layers
+    use a RotatingKVCache that is trimmable ONLY before it wraps
+    (``is_trimmable() == offset < max_size``). Once it wraps,
+    ``trim_prompt_cache`` is a silent no-op (it guards on
+    ``can_trim_prompt_cache``), so the rejected draft K/V is never rolled back
+    and the cache offset desyncs from the decode state across all layers ->
+    corrupted attention / repetition loops. We must therefore not begin a
+    speculative round whose append would push a rotating layer to (or past) its
+    wrap point: require ``offset + k < max_size`` for every windowed layer.
+    Plain KVCache layers (no ``max_size``) stay trimmable indefinitely.
+    """
+    for c in model_cache:
+        max_size = getattr(c, "max_size", None)
+        if max_size is not None:
+            if c.offset + k >= max_size:
+                return False
+        elif not c.is_trimmable():
+            return False
+    return True
+
+
 # Default hidden-state variant fed to the MTP head as `target_last_hidden`.
 # "pre_norm" is the residual stream before the target's final RMSNorm;
 # "post_norm" is the normed hidden behind the logits. On the 8-bit gemma-4-31B
@@ -709,6 +735,24 @@ def _mtp_speculative_generate_step(
                 break
 
             num_draft = min(max_tokens - ntoks, num_draft_tokens)
+
+            # Only speculate while the cache will remain trimmable through this
+            # round's (num_draft+1)-token verify append. Past the sliding window
+            # the rotating cache has wrapped and trim becomes a silent no-op, so
+            # we must NOT speculate: decode cur_y with a plain single-token
+            # target step (no draft, no trim) instead. This is exactly the
+            # no-draft path, which the rotating cache handles correctly, so
+            # generation past the window stays coherent at the cost of the
+            # speculative speedup there. (See _cache_trimmable_after.)
+            if num_draft <= 0 or not _cache_trimmable_after(model_cache, num_draft + 1):
+                sampled, logprobs, hidden = _target_forward(cur_y, 1)
+                mx.eval(sampled, logprobs)
+                cur_y = sampled
+                cur_logprobs = logprobs
+                last_hidden = hidden[hidden_key][:, -1:, :]
+                stale = 0
+                continue
+
             draft_tokens = _draft_tokens(num_draft, cur_y, last_hidden)
             mx.eval(draft_tokens)
 

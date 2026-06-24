@@ -23,8 +23,15 @@ import mlx.core as mx
 
 from mlx_lm import load
 from mlx_lm.generate import speculative_generate_step
-import mlx_lm.generate as g
 from mlx_lm.models import cache as cachemod
+
+# NB: `import mlx_lm.generate as g` would bind g to the `generate` *function*,
+# not this submodule -- mlx_lm/__init__.py does `from .generate import generate`,
+# shadowing the submodule attribute, so `import a.b as c` (compiled to
+# getattr(a,'b')) yields the function. Grab the real module from sys.modules
+# (registered by the from-import above) so g._MTP_HIDDEN_VARIANT below actually
+# sets the module global the generate loop reads at line 640.
+g = sys.modules["mlx_lm.generate"]
 
 TARGET = "unsloth/gemma-4-31b-it-MLX-8bit"
 DRAFT = "mlx-community/gemma-4-31B-it-assistant-bf16"
@@ -37,7 +44,14 @@ PROMPTS = [
     "list three lessons a modern state might draw from them. Be specific "
     "and use concrete historical detail throughout your answer.",
 ]
-N = 160
+# N must exceed the target's sliding window (gemma-4: 1024) so the gate
+# exercises the rotating-cache wrap. Under the window the MTP path speculates and
+# trims every round; past it the cache can no longer be trimmed, so the path
+# falls back to single-token target steps. A gate that stayed under the window
+# (the old N=160) passed even while real >1024-token generations degenerated
+# into repetition loops -- a false green. Default crosses the window with
+# margin; override down via MTP_ORACLE_N for a quick smoke run.
+N = int(os.environ.get("MTP_ORACLE_N", "1300"))
 ND = 3
 
 
